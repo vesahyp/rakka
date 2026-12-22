@@ -10,8 +10,9 @@ Positional columns of a CloudFront standard log (headerless TSV):
   _c0 date  _c1 time  _c2 x-edge-location  _c7 cs-uri-stem
   _c10 cs(User-Agent)  _c11 cs-uri-query
 
-Deliberately absent: the client IP (_c4). It lives in the raw logs for
-their 90 days and it stays there; this table is what outlives them.
+The client IP (_c4) is read only by clavesa's shared classifier
+(clavesa_bots.flag_bots), to tell datacenter ranges from people, and is
+never kept. The raw logs hold it for their 90 days.
 
 Every beacon field rides along in the `q` map rather than being
 flattened, so a new event needs no schema change here to be countable.
@@ -22,8 +23,9 @@ crawler story stays visible.
 
 from urllib.parse import parse_qs, unquote
 
+from clavesa_bots import flag_bots
 from pyspark.sql import DataFrame, functions as F
-from pyspark.sql.types import BooleanType, MapType, StringType
+from pyspark.sql.types import MapType, StringType
 
 
 def _parse_qs(query):
@@ -37,29 +39,12 @@ def _parse_qs(query):
     return out
 
 
-# Tokens no real browser sends: the automation that does not declare
-# itself, which is most of what a small site actually sees.
-_HEADLESS = ("headless", "phantomjs", "puppeteer", "playwright", "selenium")
-
-
-def _is_bot(ua):
-    if not ua or ua == "-":
-        return True  # a request with no user-agent is not a person
-    low = ua.lower()
-    if any(token in low for token in _HEADLESS):
-        return True
-    try:
-        from crawlerdetect import CrawlerDetect
-
-        return bool(CrawlerDetect(user_agent=ua).isCrawler())
-    except Exception:
-        # The library missing must not empty the table.
-        return False
+# The game's events that only a player causes.
+INTERACTION_EVENTS = ("run_start", "pick", "altar", "altar_refund", "altar_import")
 
 
 def transform(spark, inputs: dict[str, DataFrame]) -> dict[str, DataFrame]:
     parse_udf = F.udf(_parse_qs, MapType(StringType(), StringType()))
-    bot_udf = F.udf(_is_bot, BooleanType())
 
     beacons = (
         inputs["logs"]
@@ -67,13 +52,23 @@ def transform(spark, inputs: dict[str, DataFrame]) -> dict[str, DataFrame]:
         .where(F.col("_c11").isNotNull() & (F.col("_c11") != "") & (F.col("_c11") != "-"))
         .withColumn("site", F.lit("rakka"))
         .withColumn("q", parse_udf(F.col("_c11")))
+        .withColumn("e", F.col("q")["e"])
+        .withColumn("sid", F.col("q")["sid"])
+        # The window ("1280x720", session_start only) and navigator.webdriver:
+        # what the classifier needs beside the user agent and the IP.
+        .withColumn("viewport", F.expr(
+            "CASE WHEN q['e'] = 'session_start' THEN concat(nullif(q['vw'], ''), 'x', nullif(q['vh'], '')) END"))
+        .withColumn("webdriver", F.expr("nullif(q['wd'], '')"))
     )
+    classified = flag_bots(beacons, ua="_c10", ip="_c4", session="sid", event="e",
+                           viewport="viewport", webdriver="webdriver",
+                           interaction_events=INTERACTION_EVENTS)
 
-    events = beacons.select(
+    events = classified.select(
         F.col("site"),
-        F.col("q")["e"].alias("e"),
+        F.col("e"),
         F.col("q")["uid"].alias("uid"),
-        F.col("q")["sid"].alias("sid"),
+        F.col("sid"),
         F.col("q")["p"].alias("path"),
         # The beacon's own millisecond clock; the log's date column is the
         # fallback so a wrong device clock cannot misfile events forever.
@@ -84,7 +79,8 @@ def transform(spark, inputs: dict[str, DataFrame]) -> dict[str, DataFrame]:
         ).alias("day"),
         F.hour(F.to_timestamp(F.concat_ws(" ", F.col("_c0"), F.col("_c1")))).alias("hour"),
         F.col("_c2").alias("edge"),
-        bot_udf(F.col("_c10")).alias("is_bot"),
+        F.col("is_bot"),
+        F.col("bot_name"),
         F.col("q").alias("q"),
     ).where(F.col("e").isNotNull() & (F.col("e") != ""))
 
