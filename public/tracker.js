@@ -40,6 +40,23 @@
   if (window.TRACKER_CONFIG) {
     for (var k in window.TRACKER_CONFIG) config[k] = window.TRACKER_CONFIG[k];
   }
+  // A site's own headless runs (a prerender, screenshots, an end-to-end test)
+  // set window.__PRERENDER__ in an init script, and the tracker is off for
+  // them whatever the site's config says: no site needs its own check.
+  // Only the boolean true counts: an element with id="__PRERENDER__" is
+  // also window.__PRERENDER__, and a page must not switch tracking off by
+  // having one.
+  if (window.__PRERENDER__ === true) config.enabled = false;
+  // A browser driven by automation (WebDriver, Playwright and Puppeteer set
+  // navigator.webdriver) is a test run, a screenshot run or a crawler, not a
+  // visitor, so the tracker is off for it on every site. A test that must
+  // prove the tracker works sets window.__TRACKER_TEST__ = true in an init
+  // script. Its beacons then go out, each with wd=1, and clavesa_bots
+  // classes the whole session a headless browser: an opted-in test is
+  // never counted as a visit either.
+  var automated = false;
+  try { automated = navigator.webdriver === true; } catch (e) {}
+  if (automated && window.__TRACKER_TEST__ !== true) config.enabled = false;
 
   // The signed-in identity, when the site hands one over (see setAuthId). Null
   // for every visit that never signs in, which is most of them.
@@ -48,15 +65,8 @@
   // navigator.language, read once: "fi-FI", "en-US". A browser can change it
   // mid-visit, but the next page load reads it again, which is enough.
   var browserLang = "";
-  var browserLangs = "";
   try {
     browserLang = trunc(navigator.language || "", 35);
-    // The full preference list, for session_start only: it is a property of
-    // the browser, not of each hit, and every hit carrying it would add ~20
-    // bytes to every log line for nothing.
-    if (navigator.languages && navigator.languages.length) {
-      browserLangs = trunc([].slice.call(navigator.languages, 0, 5).join(","), 100);
-    }
   } catch (e) {}
 
   var UID_KEY = "clv_uid";
@@ -140,6 +150,11 @@
       // Tracker-made, like the ids, so it skips scrub(). A site field of the
       // same name (data.bl) still wins below.
       if (browserLang) params.set("bl", browserLang);
+      // wd=1 on every beacon of an automated browser (only an opted-in test
+      // gets here), so the pipeline classes its session a bot even when the
+      // run closes before its session_start beacon leaves. Tracker-made, so
+      // it skips scrub().
+      if (automated) params.set("wd", "1");
       if (data) for (var key in data) if (data[key] != null) params.set(key, scrub(data[key]));
 
       var url = config.endpoint + "?" + params.toString();
@@ -259,8 +274,7 @@
       track("session_start", {
         ref: trunc(document.referrer, 100),
         vw: window.innerWidth,
-        vh: window.innerHeight,
-        bls: browserLangs || null
+        vh: window.innerHeight
       });
     }
 
@@ -319,6 +333,9 @@
     // via data-track are tracked; everything else is a silent no-op.
     document.addEventListener("click", function (e) {
       try {
+        // A script's el.click() or dispatchEvent is not a person, and the
+        // bot rules count a click as a person's input.
+        if (e.isTrusted === false) return;
         var el = e.target;
         var tracked = el && el.closest && el.closest("[data-track]");
         if (!tracked && config.clicks !== "all") return;
@@ -424,10 +441,31 @@
       var scrollable = doc.scrollHeight - doc.clientHeight;
       return scrollable > 0 ? Math.round((doc.scrollTop / scrollable) * 100) : 100;
     }
+    // A scroll event fires with no person too: the browser jumps to the
+    // #anchor of the URL on load, restores the position on Back or reload,
+    // and a script scrolls. A headless run opened on an anchor then sent a
+    // "scroll", which the bot rules count as a person's input. So a scroll
+    // event is sent only after the page got an input that can scroll it (a
+    // wheel, a touch, a key, a press on the scrollbar). The depth for
+    // session_end still follows every scroll: it says what was on screen.
+    var userInput = false;
+    var inputs = ["wheel", "touchstart", "keydown", "pointerdown", "mousedown"];
+    function onInput(e) {
+      // A script's dispatchEvent is not a person.
+      if (e && e.isTrusted === false) return;
+      userInput = true;
+      for (var j = 0; j < inputs.length; j++) {
+        window.removeEventListener(inputs[j], onInput, true);
+      }
+    }
+    for (var k = 0; k < inputs.length; k++) {
+      window.addEventListener(inputs[k], onInput, { capture: true, passive: true });
+    }
     function onScroll() {
       try {
         var pct = depthNow();
         if (pct > maxDepth) maxDepth = pct;
+        if (!userInput) return;
         for (var i = 0; i < milestones.length; i++) {
           var m = milestones[i];
           if (pct >= m && !hit[m]) { hit[m] = true; track("scroll", { depth: m }); }
